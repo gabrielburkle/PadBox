@@ -1,0 +1,10 @@
+.venv/
+venv/
+dist/
+build/
+__pycache__/
+*.pyc
+*.log
+# VB-CABLE files must not be committed without VB-Audio's permission
+installer/vbcable/*
+!installer/vbcable/LEIA-ME.txt

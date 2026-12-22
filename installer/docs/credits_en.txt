@@ -1,0 +1,12 @@
+﻿Credits
+
+PadBox emoji images
+The flags and the emojis that your version of Windows cannot draw come from Twemoji (graphics by Twitter, Inc. and other contributors, maintained by the jdecked/twemoji project), licensed under CC BY 4.0: https://creativecommons.org/licenses/by/4.0/
+
+Anton font
+Created by Vernon Adams, licensed under the SIL Open Font License 1.1.
+
+VB-CABLE
+By VB-Audio Software (https://vb-audio.com/Cable/). It is a separate donationware program and is not part of PadBox.
+
+Thank you for using PadBox!

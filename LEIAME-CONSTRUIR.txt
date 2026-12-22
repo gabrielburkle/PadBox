@@ -1,0 +1,14 @@
+COMO GERAR O INSTALADOR (.exe)
+
+1. Tenha o Python instalado (python.org, marcando "Add python.exe to PATH").
+2. De dois cliques em CONSTRUIR.bat.
+   Ele cria o programa com o PyInstaller e o instalador com o Inno Setup
+   (se o Inno Setup nao estiver instalado, tenta instalar pelo winget).
+3. O instalador fica em dist\PadBox-Setup-1.0.0.exe
+
+PARA ATIVAR O BOTAO "APOIAR NO KO-FI"
+Abra assets\donate.json e preencha "intl_url" com o seu link (Ko-fi, Buy Me a Coffee, PayPal.me...).
+Enquanto estiver vazio, o botao nao aparece.
+
+VB-CABLE
+Veja installer\vbcable\LEIA-ME.txt (por padrao o instalador abre a pagina oficial de download).

@@ -1,0 +1,12 @@
+﻿Créditos
+
+Imagens de emoji do PadBox
+As bandeiras e os emojis que a sua versão do Windows não sabe desenhar vêm do Twemoji (gráficos do Twitter, Inc. e outros colaboradores, mantidos pelo projeto jdecked/twemoji), licenciados sob CC BY 4.0: https://creativecommons.org/licenses/by/4.0/
+
+Fonte Anton
+Criada por Vernon Adams, licenciada sob a SIL Open Font License 1.1.
+
+VB-CABLE
+Da VB-Audio Software (https://vb-audio.com/Cable/). É um programa separado, donationware, e não faz parte do PadBox.
+
+Obrigado por usar o PadBox!

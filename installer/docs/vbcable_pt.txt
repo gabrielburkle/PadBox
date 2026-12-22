@@ -1,0 +1,16 @@
+﻿O que é o VB-CABLE e por que o PadBox usa ele?
+
+O PadBox toca seus sons em um "cabo virtual". O VB-CABLE, da VB-Audio Software, cria esse cabo: um dispositivo de áudio de mentira que manda tudo que toca nele direto para outro programa, como Discord, OBS ou um jogo.
+
+COMO USAR
+1. Instale o VB-CABLE (ele pede permissão de administrador e pode pedir para reiniciar o Windows). Se você já tem, pode pular.
+2. Abra o PadBox. Ele acha o cabo sozinho ("CABLE Input") e manda seu microfone e seus sons para ele.
+3. No Discord, OBS, no jogo ou em qualquer programa de chamada, escolha "CABLE Output (VB-Audio Virtual Cable)" como MICROFONE.
+4. Aperte um botão do PadBox: todo mundo na chamada escuta. Para ouvir os sons você também, deixe o botão "Ouvir" ligado.
+
+Dica: não escolha o CABLE como caixa de som ou fone, só como microfone do outro programa.
+
+SOBRE O VB-CABLE
+O VB-CABLE é um programa da VB-Audio Software (https://vb-audio.com/Cable/). Ele é donationware: dá para usar de graça e, se for útil para você, o autor convida a apoiar o projeto com uma doação no site da VB-Audio.
+
+O PadBox é um projeto independente e não tem ligação com a VB-Audio.

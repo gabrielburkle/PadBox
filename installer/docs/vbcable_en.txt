@@ -1,0 +1,16 @@
+﻿What is VB-CABLE and why does PadBox use it?
+
+PadBox plays your sounds into a "virtual cable". VB-CABLE, by VB-Audio Software, creates that cable: a fake audio device that sends whatever is played into it straight to another program, like Discord, OBS or a game.
+
+HOW TO USE IT
+1. Install VB-CABLE (it asks for administrator permission and may ask you to restart Windows). If you already have it, you can skip this.
+2. Open PadBox. It finds the cable by itself ("CABLE Input") and sends your microphone and your sounds into it.
+3. In Discord, OBS, your game or any call program, choose "CABLE Output (VB-Audio Virtual Cable)" as your MICROPHONE.
+4. Press a PadBox button: everyone in the call hears it. To hear the sounds yourself too, keep the "Listen" button on.
+
+Tip: do not choose CABLE as your speakers or headphones, only as the microphone of the other program.
+
+ABOUT VB-CABLE
+VB-CABLE is a program by VB-Audio Software (https://vb-audio.com/Cable/). It is donationware: it is free to try, and if you find it useful you are invited to support its author with a donation on the VB-Audio website.
+
+PadBox is a separate project and is not affiliated with VB-Audio.

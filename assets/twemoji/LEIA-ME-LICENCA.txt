@@ -1,0 +1,7 @@
+Twemoji (imagens de emoji) / Twemoji (emoji images)
+
+Graficos / Graphics: (c) Twitter, Inc. and other contributors, maintained by jdecked/twemoji.
+Licenca / License: CC BY 4.0 - https://creativecommons.org/licenses/by/4.0/
+Fonte / Source: https://github.com/jdecked/twemoji (arquivos SVG via npm @twemoji/svg)
+
+As imagens foram usadas sem alteracoes. / The images are used unmodified.

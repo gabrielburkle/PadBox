@@ -1,0 +1,13 @@
+VB-CABLE no instalador (opcional)
+
+Por padrao o instalador NAO traz o VB-CABLE: a opcao "VB-CABLE" abre a pagina oficial de download
+(https://vb-audio.com/Cable/) para a pessoa baixar de la.
+
+Se voce quiser que o instalador leve o VB-CABLE junto:
+ 1. Baixe o pacote oficial em https://vb-audio.com/Cable/ e extraia o conteudo AQUI (nesta pasta).
+    O arquivo VBCABLE_Setup_x64.exe precisa ficar em installer\vbcable\VBCABLE_Setup_x64.exe.
+ 2. Confira a licenca/regras de redistribuicao da VB-Audio (https://vb-audio.com/Services/licensing.htm)
+    e, na duvida, fale com eles antes de publicar.
+ 3. Rode o CONSTRUIR.bat de novo: o instalador passa a incluir o VB-CABLE automaticamente.
+
+Nao suba os arquivos do VB-CABLE para o repositorio publico sem ter essa permissao.

@@ -1,0 +1,47 @@
+name: Build installer
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt -r requirements-build.txt
+
+      - name: Build the app (PyInstaller)
+        run: pyinstaller --noconfirm --clean padbox.spec
+
+      - name: Install Inno Setup
+        run: choco install innosetup -y --no-progress
+
+      - name: Build the installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $v = "dev"   # build manual: nome PadBox-Setup-dev.exe, sem release
+          if ("${{ github.ref_type }}" -eq "tag") { $v = "${{ github.ref_name }}".TrimStart("v") }
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DAppVersion=$v" installer\padbox.iss
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: PadBox-Setup
+          path: dist/PadBox-Setup-*.exe
+
+      - name: Publish release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v3
+        with:
+          files: dist/PadBox-Setup-*.exe
+          generate_release_notes: true

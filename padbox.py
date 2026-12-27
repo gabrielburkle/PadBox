@@ -8,9 +8,11 @@
 """
 import collections  # noqa: F401
 import copy
+import ctypes
 import json
 import os
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -19,14 +21,13 @@ import traceback
 import uuid
 from pathlib import Path
 
-import keyboard
 import numpy as np
 import sounddevice as sd
 import soundfile as sf
-from PySide6.QtCore import QLocale, QMimeData, QPoint, QRectF, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QEvent, QLocale, QMimeData, QPoint, QRectF, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (QColor, QDesktopServices, QDrag, QFont, QFontDatabase, QFontMetrics, QIcon, QMovie,
                            QPainter, QPainterPath, QPalette, QPen, QPixmap)
-from PySide6.QtWidgets import QFrame
+from PySide6.QtWidgets import QFrame, QSystemTrayIcon
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox,
     QFileDialog, QFormLayout, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
@@ -70,6 +71,9 @@ DEFAULTS = {
     "launches": 0,        # quantas vezes o PadBox já abriu
     "coffee_hide": False, # "Não mostrar de novo" na tela do café
     "coffee_muted": False,
+    "auto_default_mic": True,   # cabo virtual vira o microfone padrão enquanto o PadBox está aberto
+    "orig_mic_id": "",          # microfone real que será devolvido ao sair
+    "tray_hint_shown": False,
     "lang_stamp": "",
     "pads": [],
 }
@@ -140,13 +144,22 @@ EN = {
     'Arraste arquivos de som para cá\nou clique em “+ Adicionar som”.': 'Drag sound files here\nor click “+ Add sound”.',
     'Arraste as bordas para escolher onde o som começa e termina.\nClique (ou arraste a linha) para tocar a partir de um ponto.': 'Drag the edges to choose where the sound starts and ends.\nClick (or drag the line) to play from a point.',
     "Cabo virtual não encontrado, então o PadBox toca só nos seus fones. Instale o <a href='https://vb-audio.com/Cable/'>VB-Cable</a> e reinicie o PadBox.": "Virtual cable not found, so PadBox only plays on your headphones. Install <a href='https://vb-audio.com/Cable/'>VB-Cable</a> and restart PadBox.",
-    "No Discord/OBS, escolha <b>CABLE Output</b> como microfone. Sem o VB-Cable? <a href='https://vb-audio.com/Cable/'>Baixe aqui</a> (grátis).": "In Discord/OBS, choose <b>CABLE Output</b> as your microphone. No VB-Cable? <a href='https://vb-audio.com/Cable/'>Download it here</a> (free).",
+    "No Discord/OBS, deixe o microfone em <b>Padrão</b> (ou escolha <b>CABLE Output</b>). Sem o VB-Cable? <a href='https://vb-audio.com/Cable/'>Baixe aqui</a> (grátis).": "In Discord/OBS, keep the microphone on <b>Default</b> (or choose <b>CABLE Output</b>). No VB-Cable? <a href='https://vb-audio.com/Cable/'>Download it here</a> (free).",
     'Erro de áudio — {err}': 'Audio error — {err}',
     'Não consegui abrir o som de “{name}”: {err}': "Couldn't open the sound of “{name}”: {err}",
     'Remover “{name}”?': 'Remove “{name}”?',
     'Não consegui importar “{name}”: {err}': "Couldn't import “{name}”: {err}",
     '▶  Tocando: ': '▶  Playing: ',
     'Idioma / Language': 'Idioma / Language',
+    'Iniciar o PadBox com o Windows': 'Start PadBox with Windows',
+    'Usar como microfone padrão enquanto aberto': 'Use as default microphone while open',
+    'Assim o Discord e os jogos usam o PadBox sem você trocar nada. Ao sair, o PadBox devolve o seu microfone de verdade.': 'This way Discord and games use PadBox without you changing anything. When you quit, PadBox gives your real microphone back.',
+    'Abrir o PadBox': 'Open PadBox',
+    'Parar todos os sons': 'Stop all sounds',
+    'Sair': 'Quit',
+    'O PadBox continua funcionando aqui na bandeja. Para fechar de vez, clique com o botão direito no ícone e escolha Sair.': 'PadBox keeps running here in the tray. To close it for good, right-click the icon and choose Quit.',
+    'em uso por outro programa': 'in use by another program',
+    'Ligue o NumLock para usar o teclado numérico': 'Turn NumLock on to use the numeric keypad',
     'A forma de onda do som aparece aqui quando você tocar um botão': "The sound's waveform shows up here when you play a button",
     'Escolher cor': 'Choose color',
     'Reinicie o PadBox para aplicar o idioma.': 'Restart PadBox to apply the language.',
@@ -246,10 +259,18 @@ KEYPAD = {82: "0", 79: "1", 80: "2", 81: "3", 75: "4", 76: "5", 77: "6", 71: "7"
           72: "8", 73: "9", 83: ".", 78: "+", 74: "-", 55: "*", 53: "/", 28: "enter"}
 
 
+# scan codes que só existem no teclado numérico (a fileira de números de cima usa 2 a 11)
+KEYPAD_DIGITS = {82: "0", 79: "1", 80: "2", 81: "3", 75: "4", 76: "5", 77: "6", 71: "7", 72: "8", 73: "9"}
+
+
 def key_name(ev):
+    n = (ev.name or "").lower()
     if getattr(ev, "is_keypad", False) and ev.scan_code in KEYPAD:
         return "num " + KEYPAD[ev.scan_code]
-    n = (ev.name or "").lower()
+    # alguns teclados/versões do Windows não marcam a tecla como "numérica": se o scan code é do
+    # teclado numérico e o nome é o dígito, é a tecla do numpad mesmo
+    if n.isdigit() and KEYPAD_DIGITS.get(ev.scan_code) == n:
+        return "num " + n
     return MOD_ALIAS.get(n, n)
 
 
@@ -286,8 +307,133 @@ def short_combo(s):
     return "+".join(("Num " + p[4:]) if p.startswith("num ") else p.title() for p in parts)
 
 
-class HotkeyManager:
-    """Atalhos globais: aceita teclado numérico, combinações e 'acordes' (ex.: Num 0 + Num 1)."""
+# scan codes e códigos de tecla (VK) do Windows
+NUMPAD_VK = {"0": 0x60, "1": 0x61, "2": 0x62, "3": 0x63, "4": 0x64, "5": 0x65, "6": 0x66, "7": 0x67,
+             "8": 0x68, "9": 0x69, "*": 0x6A, "+": 0x6B, "-": 0x6D, ".": 0x6E, "/": 0x6F}
+VK_NAMES = {"space": 0x20, "tab": 0x09, "enter": 0x0D, "backspace": 0x08, "insert": 0x2D, "delete": 0x2E,
+            "home": 0x24, "end": 0x23, "page up": 0x21, "page down": 0x22, "left": 0x25, "up": 0x26,
+            "right": 0x27, "down": 0x28, "print screen": 0x2C, "pause": 0x13, "scroll lock": 0x91,
+            "esc": 0x1B}
+MOD_BITS = {"alt": 0x1, "ctrl": 0x2, "shift": 0x4, "windows": 0x8}
+
+
+def name_to_vk(name):
+    """Nome de tecla (ex.: 'num 1', 'a', 'f5') -> código de tecla do Windows, ou None."""
+    n = (name or "").lower()
+    if n.startswith("num "):
+        return NUMPAD_VK.get(n[4:])
+    if n in VK_NAMES:
+        return VK_NAMES[n]
+    if len(n) == 1:
+        if n.isascii() and n.isalpha():
+            return ord(n.upper())
+        if n.isdigit():
+            return ord(n)
+        try:
+            vk = ctypes.windll.user32.VkKeyScanW(ord(n)) & 0xFF
+            return vk if vk != 0xFF else None
+        except Exception:
+            return None
+    if n.startswith("f") and n[1:].isdigit() and 1 <= int(n[1:]) <= 24:
+        return 0x70 + int(n[1:]) - 1
+    return None
+
+
+class NativeHotkeys:
+    """Atalhos globais pelo RegisterHotKey do Windows: não usa 'hook' de teclado, não trava o
+    teclado e funciona com jogos abertos. Roda numa thread própria, com fila de mensagens."""
+    WM_HOTKEY, WM_APPLY, WM_QUIT = 0x0312, 0x8001, 0x0012
+    MOD_NOREPEAT = 0x4000
+
+    def __init__(self, on_fire):
+        self.on_fire = on_fire
+        self.thread = None
+        self.tid = 0
+        self.ready = threading.Event()
+        self.done = threading.Event()
+        self.lock = threading.Lock()
+        self.pending = []          # [(mods, vk, pid, rótulo)]
+        self.ids = {}              # id do atalho -> pid
+        self.failed = []
+        self.crash = ""
+
+    def _ensure(self):
+        if self.thread is not None and self.thread.is_alive():
+            return True
+        self.ready.clear()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+        return self.ready.wait(3) and not self.crash
+
+    def _run(self):
+        try:
+            self._loop()
+        except Exception as e:
+            self.crash = f"{type(e).__name__}: {e}"
+            self.ready.set()
+
+    def _loop(self):
+        import ctypes.wintypes as wt
+        u, k = ctypes.windll.user32, ctypes.windll.kernel32
+        u.RegisterHotKey.argtypes = [wt.HWND, ctypes.c_int, wt.UINT, wt.UINT]
+        u.RegisterHotKey.restype = wt.BOOL
+        u.UnregisterHotKey.argtypes = [wt.HWND, ctypes.c_int]
+        u.GetMessageW.argtypes = [ctypes.POINTER(wt.MSG), wt.HWND, wt.UINT, wt.UINT]
+        u.GetMessageW.restype = ctypes.c_int
+        u.PeekMessageW.argtypes = [ctypes.POINTER(wt.MSG), wt.HWND, wt.UINT, wt.UINT, wt.UINT]
+        k.GetCurrentThreadId.restype = wt.DWORD
+        self.tid = k.GetCurrentThreadId()
+        msg = wt.MSG()
+        u.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)       # cria a fila de mensagens da thread
+        self.ready.set()
+        while True:
+            r = u.GetMessageW(ctypes.byref(msg), None, 0, 0)
+            if r <= 0:
+                break
+            if msg.message == self.WM_HOTKEY:
+                pid = self.ids.get(int(msg.wParam))
+                if pid:
+                    try:
+                        self.on_fire(pid)
+                    except Exception:
+                        pass
+            elif msg.message == self.WM_APPLY:
+                for i in list(self.ids):
+                    u.UnregisterHotKey(None, i)
+                self.ids = {}
+                with self.lock:
+                    want = list(self.pending)
+                failed = []
+                for n, (mods, vk, pid, label) in enumerate(want, 1):
+                    if u.RegisterHotKey(None, n, mods | self.MOD_NOREPEAT, vk):
+                        self.ids[n] = pid
+                    else:
+                        failed.append(label)
+                self.failed = failed
+                self.done.set()
+        for i in list(self.ids):
+            u.UnregisterHotKey(None, i)
+
+    def apply(self, items):
+        """Troca todos os atalhos registrados. Devolve os rótulos dos que o Windows recusou."""
+        if not self._ensure():
+            return []
+        with self.lock:
+            self.pending = list(items)
+        self.done.clear()
+        ctypes.windll.user32.PostThreadMessageW(self.tid, self.WM_APPLY, 0, 0)
+        self.done.wait(2)
+        return list(self.failed)
+
+    def stop(self):
+        if self.thread is not None and self.thread.is_alive():
+            ctypes.windll.user32.PostThreadMessageW(self.tid, self.WM_QUIT, 0, 0)
+            self.thread.join(1)
+
+
+class ChordHook:
+    """Acordes (2 ou mais teclas ao mesmo tempo): para isso é preciso observar o teclado,
+    então usa a biblioteca 'keyboard'. Só liga se existir algum acorde."""
 
     def __init__(self, on_fire):
         self.on_fire = on_fire
@@ -299,6 +445,7 @@ class HotkeyManager:
         self.suppress = False
         self.error = ""
         self._hooked = False
+        self._kb = None
 
     def configure(self, mapping, suppress):
         combos = {}
@@ -306,13 +453,19 @@ class HotkeyManager:
             ks = parse_combo(hk)
             if ks:
                 combos[ks] = pid
-        self.chords = [c for c in combos if len([k for k in c if k not in MODS]) >= 2]
+        self.chords = list(combos)
         self.combos = combos
+        if not combos:
+            self.stop()
+            self.error = ""
+            return
         if self._hooked and suppress != self.suppress:
             self.stop()
         self.suppress = suppress
         if not self._hooked:
             try:
+                import keyboard
+                self._kb = keyboard
                 keyboard.hook(self._handle, suppress=suppress)
                 self._hooked = True
                 self.error = ""
@@ -320,12 +473,12 @@ class HotkeyManager:
                 self.error = str(e)
 
     def stop(self):
-        if self._hooked:
+        if self._hooked and self._kb is not None:
             try:
-                keyboard.unhook(self._handle)
+                self._kb.unhook(self._handle)
             except Exception:
                 pass
-            self._hooked = False
+        self._hooked = False
         self.down.clear()
         self.blocked.clear()
 
@@ -363,41 +516,184 @@ class HotkeyManager:
         except Exception:
             return True
 
-    def capture(self, done):
-        """Grava a próxima combinação digitada e chama done(texto). Esc sozinho = remover."""
-        st = {"down": set(), "order": []}
 
-        def h(ev):
-            name = key_name(ev)
-            if ev.event_type == "down":
-                st["down"].add(name)
-                if name not in st["order"]:
-                    st["order"].append(name)
-                return
-            st["down"].discard(name)
-            if st["down"]:
-                return
-            if not [n for n in st["order"] if n not in MODS]:
-                st["order"].clear()
-                return
-            try:
-                keyboard.unhook(h)
-            except Exception:
-                pass
-            self.paused = False
-            done("" if st["order"] == ["esc"] else format_combo(st["order"]))
+class HotkeyManager:
+    """Atalhos globais. Teclas soltas e 'tecla + Ctrl/Alt/Shift' usam o RegisterHotKey do Windows
+    (confiável). Acordes (Num 0 + Num 1) usam o monitor de teclado, se disponível."""
 
-        try:
-            self.paused = True
-            keyboard.hook(h)
-            return True
-        except Exception as e:
-            self.paused = False
-            self.error = str(e)
-            return False
+    def __init__(self, on_fire):
+        self.native = NativeHotkeys(on_fire) if sys.platform == "win32" else None
+        self.chord = ChordHook(on_fire)
+        self.error = ""
+        self.paused = False
+        self._singles = []
+        self._chords = {}
+        self._suppress = False
+        self._bad = []
+
+    def configure(self, mapping, suppress):
+        singles, chords, bad = [], {}, []
+        for hk, pid in mapping.items():
+            names = split_combo(hk)
+            mods = [n for n in names if n in MODS]
+            keys = [n for n in names if n not in MODS]
+            if not keys:
+                continue
+            if len(keys) >= 2:
+                chords[hk] = pid
+                continue
+            vk = name_to_vk(keys[0])
+            if vk is None:
+                bad.append(pretty_combo(hk))
+                continue
+            singles.append((sum(MOD_BITS[m] for m in mods), vk, pid, pretty_combo(hk)))
+        self._singles, self._chords, self._suppress, self._bad = singles, chords, suppress, bad
+        self._apply()
+
+    def _apply(self):
+        failed = list(self._bad)
+        if self.native is not None:
+            failed += self.native.apply([] if self.paused else self._singles)
+        self.chord.paused = self.paused
+        self.chord.configure(self._chords, self._suppress)
+        msgs = []
+        if self.native is not None and self.native.crash:
+            msgs.append(self.native.crash)
+        elif failed:
+            msgs.append(", ".join(failed) + " (" + tr("em uso por outro programa") + ")")
+        if self.chord.error:
+            msgs.append(self.chord.error)
+        self.error = "; ".join(msgs)
+
+    def pause(self):
+        """Solta os atalhos (usado enquanto o usuário grava uma tecla nova)."""
+        self.paused = True
+        self._apply()
+
+    def resume(self):
+        self.paused = False
+        self._apply()
+
+    def stop(self):
+        if self.native is not None:
+            self.native.stop()
+        self.chord.stop()
 
 
 HK = None
+
+# ------------------------------------------------- iniciar com o Windows
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+
+def autostart_command():
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}" --minimized'
+    return f'"{sys.executable}" "{Path(__file__).resolve()}" --minimized'
+
+
+def autostart_enabled():
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            winreg.QueryValueEx(k, "PadBox")
+        return True
+    except Exception:
+        return False
+
+
+def set_autostart(on):
+    if sys.platform != "win32":
+        return
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+            if on:
+                winreg.SetValueEx(k, "PadBox", 0, winreg.REG_SZ, autostart_command())
+            else:
+                try:
+                    winreg.DeleteValue(k, "PadBox")
+                except FileNotFoundError:
+                    pass
+    except Exception:
+        pass
+
+
+# ------------------------------------------- microfone padrão do Windows
+class DefaultMic:
+    """Lê e troca o microfone padrão do Windows (por um script do PowerShell, num processo à parte:
+    se algo der errado, o PadBox não é afetado)."""
+    SCRIPT = ASSETS / "defaultmic.ps1"
+
+    def _run(self, *args, timeout=40):
+        if sys.platform != "win32" or not self.SCRIPT.exists():
+            return None
+        try:
+            r = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                 "-File", str(self.SCRIPT), *args],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=timeout, creationflags=0x08000000)       # CREATE_NO_WINDOW
+        except Exception:
+            return None
+        if r.returncode != 0:
+            return None
+        return [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+
+    def info(self):
+        """(id do microfone padrão, [(id, nome), ...]) ou None."""
+        out = self._run("info")
+        if not out:
+            return None
+        default_id, devices = "", []
+        for ln in out:
+            parts = ln.split("|")
+            if parts[0] == "DEFAULT" and len(parts) > 1:
+                default_id = parts[1]
+            elif parts[0] == "DEVICE" and len(parts) > 2:
+                devices.append((parts[1], parts[2]))
+        return default_id, devices
+
+    def set(self, dev_id):
+        out = self._run("set", dev_id)
+        return bool(out and out[-1] == "OK")
+
+
+def match_input(ins, friendly):
+    """Acha, na lista do PortAudio (nomes cortados em 31 letras), o microfone com esse nome."""
+    f = (friendly or "").lower()
+    if not f:
+        return None
+    for _, n in ins:
+        nl = n.lower()
+        if "cable" in nl or "mapper" in nl or "mapeador" in nl:
+            continue
+        if f.startswith(nl) or nl.startswith(f):
+            return n
+    return None
+
+
+def single_instance():
+    """Devolve um servidor local (esta é a única cópia rodando) ou None (já tem outra aberta;
+    nesse caso pede para ela aparecer)."""
+    from PySide6.QtNetwork import QLocalServer, QLocalSocket
+    name = "PadBox-single-instance"
+    sock = QLocalSocket()
+    sock.connectToServer(name)
+    if sock.waitForConnected(300):
+        sock.write(b"show")
+        sock.flush()
+        sock.waitForBytesWritten(300)
+        sock.disconnectFromServer()
+        return None
+    QLocalServer.removeServer(name)
+    srv = QLocalServer()
+    srv.listen(name)
+    return srv
+
+
 
 
 # ----------------------------------------------------------------- audio
@@ -1336,13 +1632,126 @@ class EmojiPicker(QDialog):
         self.accept()
 
 
+def _kv(x):
+    return getattr(x, "value", x)
+
+
+_QK = {n: _kv(getattr(Qt.Key, n)) for n in dir(Qt.Key) if n.startswith("Key_")}
+_QK_NAMES = {
+    "Key_Space": "space", "Key_Tab": "tab", "Key_Backspace": "backspace", "Key_Insert": "insert",
+    "Key_Delete": "delete", "Key_Home": "home", "Key_End": "end", "Key_PageUp": "page up",
+    "Key_PageDown": "page down", "Key_Left": "left", "Key_Up": "up", "Key_Right": "right",
+    "Key_Down": "down", "Key_Pause": "pause", "Key_Print": "print screen", "Key_ScrollLock": "scroll lock",
+    "Key_Escape": "esc", "Key_Return": "enter", "Key_Enter": "enter",
+}
+_QK_BY_VALUE = {v: _QK_NAMES[n] for n, v in _QK.items() if n in _QK_NAMES}
+_QK_KEYPAD = {_QK["Key_Asterisk"]: "*", _QK["Key_Plus"]: "+", _QK["Key_Minus"]: "-",
+              _QK["Key_Period"]: ".", _QK["Key_Comma"]: ".", _QK["Key_Slash"]: "/"}
+_QK_NAV = {_QK[n] for n in ("Key_Home", "Key_End", "Key_PageUp", "Key_PageDown", "Key_Left", "Key_Up",
+                            "Key_Right", "Key_Down", "Key_Insert", "Key_Delete", "Key_Clear") if n in _QK}
+_QK_MODS = {_QK[n] for n in ("Key_Control", "Key_Shift", "Key_Alt", "Key_Meta", "Key_AltGr") if n in _QK}
+
+
+def qt_key_name(ev):
+    """Nome da tecla de um QKeyEvent no mesmo formato dos atalhos salvos ('num 1', 'a', 'f5'...).
+    Devolve '' para teclas que não servem e 'numlock' se o teclado numérico está desligado."""
+    k = ev.key()
+    kp = bool(ev.modifiers() & Qt.KeypadModifier)
+    if kp and _QK["Key_0"] <= k <= _QK["Key_9"]:
+        return "num " + chr(k)
+    if kp and k in _QK_KEYPAD:
+        return "num " + _QK_KEYPAD[k]
+    if kp and k in _QK_NAV:
+        return "numlock"                       # teclado numérico com NumLock desligado
+    if kp and k in (_QK["Key_Return"], _QK["Key_Enter"]):
+        return ""                              # Enter do numpad = igual ao Enter normal: não suportado
+    if _QK["Key_A"] <= k <= _QK["Key_Z"]:
+        return chr(k).lower()
+    if _QK["Key_0"] <= k <= _QK["Key_9"]:
+        return chr(k)
+    if _QK["Key_F1"] <= k <= _QK["Key_F1"] + 23:
+        return f"f{k - _QK['Key_F1'] + 1}"
+    if k in _QK_BY_VALUE:
+        return _QK_BY_VALUE[k]
+    t = ev.text()
+    if len(t) == 1 and t.isprintable() and not t.isspace():
+        return t.lower()
+    return ""
+
+
+def qt_mods(modifiers):
+    out = []
+    if modifiers & Qt.ControlModifier:
+        out.append("ctrl")
+    if modifiers & Qt.AltModifier:
+        out.append("alt")
+    if modifiers & Qt.ShiftModifier:
+        out.append("shift")
+    if modifiers & Qt.MetaModifier:
+        out.append("windows")
+    return out
+
+
+# ---- teclas apertadas, perguntando direto ao Windows (não depende de foco, de hook nem do Qt)
+VK_MOD_GROUPS = {"ctrl": {0x11, 0xA2, 0xA3}, "alt": {0x12, 0xA4, 0xA5},
+                 "shift": {0x10, 0xA0, 0xA1}, "windows": {0x5B, 0x5C}}
+_VK_ALL_MODS = set().union(*VK_MOD_GROUPS.values())
+_VK_IGNORED = {0x01, 0x02, 0x04, 0x05, 0x06, 0x14, 0x90, 0xFF}      # mouse, CapsLock, NumLock
+_VK_NAV = {0x0C, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E}
+_VK_BY_NAME = {v: k for k, v in VK_NAMES.items()}
+_ASYNC_READY = False
+
+
+def vk_to_name(vk):
+    for k, v in NUMPAD_VK.items():
+        if v == vk:
+            return "num " + k
+    if 0x30 <= vk <= 0x39 or 0x41 <= vk <= 0x5A:
+        return chr(vk).lower()
+    if 0x70 <= vk <= 0x87:
+        return f"f{vk - 0x6F}"
+    if vk in _VK_BY_NAME:
+        return _VK_BY_NAME[vk]
+    try:
+        ch = ctypes.windll.user32.MapVirtualKeyW(vk, 2) & 0x7FFFFFFF      # tecla -> caractere
+        if ch and chr(ch).isprintable() and not chr(ch).isspace():
+            return chr(ch).lower()
+    except Exception:
+        pass
+    return ""
+
+
+def pressed_vks():
+    """Conjunto de códigos de tecla que estão apertados agora (GetAsyncKeyState)."""
+    global _ASYNC_READY
+    u = ctypes.windll.user32
+    if not _ASYNC_READY:
+        u.GetAsyncKeyState.argtypes = [ctypes.c_int]
+        u.GetAsyncKeyState.restype = ctypes.c_short
+        _ASYNC_READY = True
+    return {vk for vk in range(8, 255) if vk not in _VK_IGNORED and u.GetAsyncKeyState(vk) & 0x8000}
+
+
 class HotkeyButton(QPushButton):
-    captured = Signal(str)
+    """Botão que grava um atalho: clique, aperte as teclas e solte. No Windows pergunta direto ao
+    sistema quais teclas estão apertadas e bloqueia o teclado para o resto do programa enquanto
+    grava (assim nada mais, como um controle de volume, reage às teclas)."""
+    USE_POLL = sys.platform == "win32"
 
     def __init__(self, value=""):
         super().__init__()
         self.value = value
-        self.captured.connect(self._done)
+        self.recording = False
+        self.order = []
+        self.down = set()
+        self.mods = []
+        self._stale = set()
+        self._kp_nav = 0.0
+        self._t0 = 0.0
+        self._timer = QTimer(self)
+        self._timer.setInterval(15)
+        self._timer.timeout.connect(self._poll)
+        self.setFocusPolicy(Qt.StrongFocus)
         self.clicked.connect(self._start)
         self._refresh()
 
@@ -1350,16 +1759,141 @@ class HotkeyButton(QPushButton):
         self.setText(pretty_combo(self.value) if self.value else tr("Sem atalho (clique para gravar)"))
 
     def _start(self):
+        if self.recording:                     # clicar de novo cancela (e nunca fica preso gravando)
+            self._end()
+            self._refresh()
+            return
+        self.recording = True
+        self.order, self.down, self.mods = [], set(), []
+        self._kp_nav = 0.0
+        self._t0 = time.time()
         self.setText(tr("Pressione as teclas...  (Esc = remover)"))
-        self.setEnabled(False)
-        if HK is None or not HK.capture(self.captured.emit):
-            self.setEnabled(True)
-            self.setText(tr("Não consegui ouvir o teclado"))
+        self._paused = False
+        try:
+            if HK is not None:
+                HK.pause()                     # senão o Windows engole a tecla antes de chegar aqui
+                self._paused = True
+        except Exception:
+            pass
+        self._stale = set()
+        if self.USE_POLL:
+            try:
+                self._stale = pressed_vks()    # teclas que já estavam apertadas (ex.: Espaço que ativou o botão)
+            except Exception:
+                self.USE_POLL = False
+        QApplication.instance().installEventFilter(self)
+        self.grabKeyboard()
+        if self.USE_POLL:
+            self._timer.start()
 
-    def _done(self, v):
-        self.value = v
-        self.setEnabled(True)
+    def _end(self):
+        self.recording = False
+        self._timer.stop()
+        try:
+            QApplication.instance().removeEventFilter(self)
+        except Exception:
+            pass
+        self.releaseKeyboard()
+        if getattr(self, "_paused", False):
+            self._paused = False
+            try:
+                HK.resume()
+            except Exception:
+                pass
+
+    def _live(self):
+        names = format_combo(self.mods + self.order)
+        self.setText(pretty_combo(names) + " …" if names else tr("Pressione as teclas...  (Esc = remover)"))
+
+    def _finish(self):
+        value = "" if (self.order == ["esc"] and not self.mods) else format_combo(self.mods + self.order)
+        self._end()
+        self.value = value
         self._refresh()
+
+    # ---------------------------------------------------- caminho principal (Windows)
+    def _poll(self):
+        try:
+            pressed = pressed_vks()
+        except Exception:
+            return
+        self._stale &= pressed                 # soltou: deixa de ignorar
+        pressed -= self._stale
+        keys = {vk for vk in pressed if vk not in _VK_ALL_MODS}
+        if keys:
+            self.mods = [m for m in MODS if VK_MOD_GROUPS.get(m, set()) & pressed]
+            for vk in sorted(keys):
+                if vk in _VK_NAV and time.time() - self._kp_nav < 1.0:
+                    self.setText(tr("Ligue o NumLock para usar o teclado numérico"))
+                    continue
+                name = vk_to_name(vk)
+                if name and name not in self.order:
+                    self.order.append(name)
+            if self.order:
+                self._live()
+        elif self.order:
+            self._finish()
+        elif time.time() - self._t0 > 20:
+            self._end()
+            self._refresh()
+
+    # ----------------------------- filtro de teclado do programa todo (engole as teclas)
+    def eventFilter(self, obj, ev):
+        if not self.recording:
+            return False
+        t = ev.type()
+        if t in (QEvent.KeyPress, QEvent.KeyRelease, QEvent.ShortcutOverride):
+            if self.USE_POLL:
+                if t == QEvent.KeyPress and (ev.modifiers() & Qt.KeypadModifier) and ev.key() in _QK_NAV:
+                    self._kp_nav = time.time()  # o numpad está mandando setas: NumLock desligado
+                ev.accept()
+                return True
+            if t == QEvent.KeyPress:
+                self.keyPressEvent(ev)
+            elif t == QEvent.KeyRelease:
+                self.keyReleaseEvent(ev)
+            ev.accept()
+            return True
+        return False
+
+    # ----------------------------------------- caminho alternativo (fora do Windows / testes)
+    def keyPressEvent(self, ev):
+        if not self.recording:
+            return super().keyPressEvent(ev)
+        ev.accept()
+        if ev.isAutoRepeat():
+            return
+        if ev.key() in _QK_MODS:
+            self.mods = qt_mods(ev.modifiers())
+            self._live()
+            return
+        name = qt_key_name(ev)
+        if name == "numlock":
+            self.setText(tr("Ligue o NumLock para usar o teclado numérico"))
+            return
+        if not name:
+            return
+        self.mods = qt_mods(ev.modifiers())
+        if name not in self.order:
+            self.order.append(name)
+        self.down.add(name)
+        self._live()
+
+    def keyReleaseEvent(self, ev):
+        if not self.recording:
+            return super().keyReleaseEvent(ev)
+        ev.accept()
+        if ev.isAutoRepeat() or ev.key() in _QK_MODS:
+            return
+        self.down.discard(qt_key_name(ev))
+        if not self.down and self.order:
+            self._finish()
+
+    def hideEvent(self, ev):
+        if self.recording:                     # fechou o diálogo no meio da gravação
+            self._end()
+            self._refresh()
+        super().hideEvent(ev)
 
 
 class EditDialog(QDialog):
@@ -1509,11 +2043,17 @@ class SettingsDialog(QDialog):
         self.mon_on = QCheckBox(tr("Ouvir os sons nos meus fones também"))
         self.mon_on.setChecked(cfg["monitor_on"])
         self.stop_hk = HotkeyButton(cfg["stop_hotkey"])
+        self.autostart = QCheckBox(tr("Iniciar o PadBox com o Windows"))
+        self.autostart.setChecked(autostart_enabled())
+        self.auto_mic = QCheckBox(tr("Usar como microfone padrão enquanto aberto"))
+        self.auto_mic.setToolTip(tr("Assim o Discord e os jogos usam o PadBox sem você trocar nada. "
+                                    "Ao sair, o PadBox devolve o seu microfone de verdade."))
+        self.auto_mic.setChecked(cfg.get("auto_default_mic", True))
         self.suppress = QCheckBox(tr("Bloquear a tecla do atalho nos outros programas"))
         self.suppress.setToolTip(tr("Com isso, apertar Num 1 não digita “1” no Discord, jogo, etc."))
         self.suppress.setChecked(cfg.get("suppress", False))
 
-        note = QLabel(tr("No Discord/OBS, escolha <b>CABLE Output</b> como microfone. "
+        note = QLabel(tr("No Discord/OBS, deixe o microfone em <b>Padrão</b> (ou escolha <b>CABLE Output</b>). "
             "Sem o VB-Cable? <a href='https://vb-audio.com/Cable/'>Baixe aqui</a> (grátis)."))
         note.setObjectName("muted")
         note.setOpenExternalLinks(True)
@@ -1526,7 +2066,8 @@ class SettingsDialog(QDialog):
         form.addRow(tr("Meus fones / caixas"), self.mon)
         form.addRow("", self.mon_on)
         form.addRow(tr("Atalho: parar tudo"), self.stop_hk)
-        form.addRow("", self.suppress)
+        form.addRow("", self.auto_mic)
+        form.addRow("", self.autostart)
         self.lang = QComboBox()
         self.lang.addItem("Português", "pt")
         self.lang.addItem("English", "en")
@@ -1550,7 +2091,8 @@ class SettingsDialog(QDialog):
         return {"mic": self.mic.currentData(), "cable": self.cable.currentData(),
                 "monitor": self.mon.currentData(), "monitor_on": self.mon_on.isChecked(),
                 "stop_hotkey": self.stop_hk.value, "suppress": self.suppress.isChecked(),
-                "lang": self.lang.currentData()}
+                "lang": self.lang.currentData(), "auto_default_mic": self.auto_mic.isChecked(),
+                "autostart": self.autostart.isChecked()}
 
 
 try:
@@ -1853,6 +2395,8 @@ class CoffeeDialog(QDialog):
 
 class Main(QMainWindow):
     trigger = Signal(str)
+    dm_ready = Signal(object)
+    dm_set = Signal(bool)
 
     def __init__(self):
         super().__init__()
@@ -1870,11 +2414,22 @@ class Main(QMainWindow):
         SOUNDS.mkdir(parents=True, exist_ok=True)
         global HK
         HK = HotkeyManager(lambda pid: self.trigger.emit(pid))
+        self.defmic = DefaultMic()
+        self.pinned_mic = ""           # microfone real fixado (evita eco quando o cabo vira o padrão)
+        self._audio_msgs = []
+        self._dm_busy = False
+        self._dm_active = False
+        self._quitting = False
+        self._down = False
+        self.dm_ready.connect(self.on_dm_ready)
+        self.dm_set.connect(self.on_dm_set)
         self._build_ui()
         self.trigger.connect(self.on_trigger)
         self.rebuild()
         self.start_audio()
         self.register_hotkeys()
+        self._setup_tray()
+        QTimer.singleShot(1200, self.start_default_mic)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
         self.timer.start(40)
@@ -2005,7 +2560,10 @@ class Main(QMainWindow):
     # ----------------------------------------------------------- áudio
     def start_audio(self):
         ins, outs = audio_devices()
-        mic_i = find_index(ins, self.cfg["mic"])
+        mic_name = self.cfg["mic"] or self.pinned_mic
+        mic_i = find_index(ins, mic_name) if mic_name else None
+        if mic_i is not None and "cable" in dict(ins)[mic_i].lower():     # nunca usar o cabo como microfone (daria eco)
+            mic_i = next((i for i, n in ins if "cable" not in n.lower() and "mapper" not in n.lower()), None)
         cable = self.cfg["cable"]
         if cable == "":
             cable_i = next((i for i, n in outs if "CABLE Input" in n), None)
@@ -2021,8 +2579,73 @@ class Main(QMainWindow):
             msgs.append(tr("Cabo virtual não encontrado, então o PadBox toca só nos seus fones. "
                         "Instale o <a href='https://vb-audio.com/Cable/'>VB-Cable</a> e reinicie o PadBox."))
         msgs += [tr("Erro de áudio — {err}").format(err=e) for e in errors]
+        self._audio_msgs = msgs
+        self.refresh_banner()
+
+    def refresh_banner(self):
+        msgs = list(self._audio_msgs)
+        if HK is not None and HK.error:
+            msgs.append(tr("Atalhos globais indisponíveis: ") + HK.error)
         self.banner.setText("<br>".join(msgs))
         self.banner.setVisible(bool(msgs))
+
+    # ---------------------------------------- microfone padrão automático
+    def start_default_mic(self):
+        if sys.platform != "win32" or not self.cfg.get("auto_default_mic", True):
+            return
+        if not self.engine.has_cable or self._dm_busy or self._dm_active:
+            return
+        self._dm_busy = True
+        saved = self.cfg.get("orig_mic_id", "")
+
+        def work():
+            res = None
+            info = self.defmic.info()
+            if info:
+                default_id, devices = info
+                names = dict(devices)
+                cable = next((d for d in devices if "cable output" in d[1].lower()), None)
+                if cable:
+                    orig = default_id
+                    if default_id == cable[0]:       # o PadBox anterior não devolveu: usa o que ficou guardado
+                        orig = saved if saved in names else ""
+                    res = {"cable": cable[0], "orig": orig, "orig_name": names.get(orig, "")}
+            self.dm_ready.emit(res)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_dm_ready(self, res):
+        self._dm_busy = False
+        if not res or not res["orig"]:
+            return                                    # não deu para saber qual é o microfone real: não mexe
+        ins, _ = audio_devices()
+        mic = match_input(ins, res["orig_name"])
+        if mic is None:
+            return
+        self.pinned_mic = mic
+        self.start_audio()                            # fixa o microfone real ANTES de trocar o padrão (sem eco)
+        self.cfg["orig_mic_id"] = res["orig"]
+        save_config(self.cfg)
+        self._dm_busy = True
+        cable_id = res["cable"]
+
+        def work():
+            self.dm_set.emit(self.defmic.set(cable_id))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_dm_set(self, ok):
+        self._dm_busy = False
+        self._dm_active = bool(ok)
+
+    def restore_default_mic(self):
+        """Devolve o microfone real como padrão (bloqueia até terminar)."""
+        orig = self.cfg.get("orig_mic_id", "")
+        if self._dm_active and orig:
+            if self.defmic.set(orig):
+                self.cfg["orig_mic_id"] = ""
+            self._dm_active = False
+        save_config(self.cfg)
 
     def open_coffee(self, auto=False):
         CoffeeDialog(self.cfg, auto, self).exec()
@@ -2048,7 +2671,12 @@ class Main(QMainWindow):
             self.btn_mon.setChecked(self.cfg["monitor_on"])
             self.btn_mon.blockSignals(False)
             save_config(self.cfg)
+            set_autostart(dlg.values()["autostart"])
             self.start_audio()
+            if self.cfg.get("auto_default_mic", True):
+                self.start_default_mic()
+            elif self._dm_active:
+                self.restore_default_mic()
             if lang_changed:
                 QMessageBox.information(self, "PadBox", tr("Reinicie o PadBox para aplicar o idioma."))
         self.register_hotkeys()
@@ -2078,8 +2706,7 @@ class Main(QMainWindow):
         if self.cfg["stop_hotkey"]:
             mapping[self.cfg["stop_hotkey"]] = "__stop__"
         HK.configure(mapping, self.cfg.get("suppress", False))
-        if HK.error:
-            self.now.setText(tr("Atalhos globais indisponíveis: ") + HK.error)
+        self.refresh_banner()
 
     def on_trigger(self, pid):
         if pid == "__stop__":
@@ -2317,11 +2944,63 @@ class Main(QMainWindow):
             self._now_text = text
             self.now.setText(text)
 
-    def closeEvent(self, e):
+    # --------------------------------------------------- bandeja / sair
+    def _setup_tray(self):
+        self.tray = None
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        self.tray = QSystemTrayIcon(QIcon(str(ASSETS / "padbox.png")), self)
+        self.tray.setToolTip("PadBox")
+        menu = QMenu()
+        menu.addAction(tr("Abrir o PadBox"), self.bring_to_front)
+        menu.addAction(tr("Parar todos os sons"), lambda: self.engine.stop_all())
+        menu.addSeparator()
+        menu.addAction(tr("Sair"), self.quit_app)
+        self._tray_menu = menu
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(self._tray_clicked)
+        self.tray.show()
+
+    def _tray_clicked(self, reason):
+        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+            self.bring_to_front()
+
+    def bring_to_front(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def shutdown(self):
+        """Fecha tudo e devolve o microfone do Windows. Pode ser chamado mais de uma vez."""
+        if self._down:
+            return
+        self._down = True
         save_config(self.cfg)
         self.engine.stop()
         HK.stop()
+        self.restore_default_mic()
+        if getattr(self, "tray", None):
+            self.tray.hide()
+
+    def quit_app(self):
+        self._quitting = True
+        self.shutdown()
+        QApplication.quit()
+
+    def closeEvent(self, e):
+        if self.tray is not None and not self._quitting:
+            e.ignore()                      # o X só esconde: o PadBox segue funcionando na bandeja
+            self.hide()
+            if not self.cfg.get("tray_hint_shown"):
+                self.cfg["tray_hint_shown"] = True
+                save_config(self.cfg)
+                self.tray.showMessage("PadBox", tr("O PadBox continua funcionando aqui na bandeja. "
+                                                    "Para fechar de vez, clique com o botão direito no ícone e escolha Sair."),
+                                      QSystemTrayIcon.Information, 7000)
+            return
+        self.shutdown()
         super().closeEvent(e)
+        QApplication.quit()
 
 
 def main():
@@ -2341,6 +3020,10 @@ def main():
             pass
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
+    app.setQuitOnLastWindowClosed(False)         # fechar a janela só manda para a bandeja
+    srv = single_instance()
+    if srv is None:                              # já existe um PadBox aberto: ele aparece e este fecha
+        sys.exit(0)
     cfg0 = load_config()
     before = dict(cfg0)
     LANG = detect_lang(cfg0)
@@ -2363,7 +3046,10 @@ def main():
     app.setPalette(pal)
     app.setStyleSheet(STYLE)
     win = Main()
-    win.show()
+    srv.newConnection.connect(lambda: (srv.nextPendingConnection(), win.bring_to_front()))
+    app.aboutToQuit.connect(win.shutdown)
+    if not ("--minimized" in sys.argv and win.tray is not None):
+        win.show()
     sys.exit(app.exec())
 
 
